@@ -125,6 +125,11 @@ def forgotten_history(state, spaces):
             for source in entry.get("memory_source_ids", [])}
 
 
+def deletion_space(state, identifier):
+    entry = state.get('deleted', {}).get(identifier) or state.get('compacted_deletions', {}).get(identifier)
+    return normalize_space(entry['space']) if entry else None
+
+
 def migrated_revision(state, identifier, revision):
     """Rebase only an unchanged migration bump, never a later real edit."""
     original = state.get('owner_space_revisions', {}).get(identifier)
@@ -183,7 +188,7 @@ def validate_record(state, record, internal=False):
             topic = data["discussion"]
             require(data["role"] == "user" and "origin" not in data)
             fields(topic, ["kind", "title"], ["source", "url"])
-            require(topic["kind"] in ("news", "evening"))
+            require(topic["kind"] in ("news", "evening", "thought"))
             string(topic["title"], 512)
             if "source" in topic:
                 string(topic["source"], 120)
@@ -406,8 +411,9 @@ def delete_record(state, record_id):
                 state["deleted"][key]["memory_source_ids"] = [ref["id"] for ref in refs(record)]
                 if record['data'].get('slot'):
                     from .profile import normalize_value
-                    state['deleted'][key].update(memory_slot=record['data']['slot'],
-                        memory_value=normalize_value(record['data'].get('value', record['data']['text'])))
+                    value = normalize_value(record['data'].get('value', record['data']['text']))
+                    if value:
+                        state['deleted'][key].update(memory_slot=record['data']['slot'], memory_value=value)
             del state["records"][key]
     summaries = state.get('private_items', {}).get('profile_consolidation', {}).get('summaries', {})
     for space, entry in list(summaries.items()):
@@ -442,6 +448,7 @@ def mutate(state, device_id, command):
         command['record']['space'] = normalize_space(command['record'].get('space'))
     normalized_hash = hashlib.sha256(canonical(command)).hexdigest()
     key = "operation:" + operation_id
+    deleted_space = deletion_space(state, command["id"])
     previous = state["receipts"].get(key)
     if previous:
         require(normalize_space(previous["space"]) in normalize_spaces(state["devices"][device_id]["spaces"]), "PERMISSION_REVOKED", 403)
@@ -454,13 +461,16 @@ def mutate(state, device_id, command):
                 legacy['record']['space'] = alias
                 hashes.add(hashlib.sha256(canonical(legacy)).hexdigest())
         require(previous["hash"] in hashes, "IDEMPOTENCY_MISMATCH", 409)
+        require(deleted_space is None or command["action"] != "put", "DELETED_OBJECT", 409)
         return previous["result"]
     device = state["devices"][device_id]
     device['spaces'] = normalize_spaces(device['spaces'])
     old = state["records"].get(command["id"])
     require(not old or old['kind'] != 'legacy_grant', 'USE_LEGACY_ACTION', 403)
     require(old is None or visible(old, device), "NOT_FOUND", 404)
-    require(command["id"] not in state["deleted"], "DELETED_OBJECT", 409)
+    if deleted_space is not None:
+        require(deleted_space in device["spaces"], "NOT_FOUND", 404)
+        raise Problem("DELETED_OBJECT", 409)
     command['base_revision'] = migrated_revision(state, command['id'], command['base_revision'])
     require(command["base_revision"] == (old["revision"] if old else 0), "REVISION_CONFLICT", 409)
     if command["action"] == "delete":
@@ -526,6 +536,8 @@ def mutate(state, device_id, command):
         notify(state, 'record')
         clear_indexes(state)
         result = {"id": record["id"], "revision": record["revision"], "deleted": False}
+        if operation_id.startswith('confirmed-') and record['id'].startswith('thought-draft-'):
+            result['confirmation_device'] = device_id
         receipt_space = record['space']
     state["seq"] += 1
     # Sync can contain automated imports and delayed outbox writes. Only the
@@ -554,12 +566,18 @@ def snapshot(state, device, record_ids=None, *, job_ids=None, deleted_ids=None) 
     candidates = state['records'].values() if record_ids is None else (state['records'][key] for key in record_ids if key in state['records'])
     records = [copy.deepcopy(r) for r in candidates if visible(r, device)]
     for record in records:
+        if record['kind'] in {'project','context'}:
+            project_ids = [identifier for identifier, bindings in state.get('connector_project_bindings', {}).items()
+                           if record['id'] in bindings]
+            if project_ids:
+                record['project_ids'] = project_ids
         if record["kind"] == "memory":
             record["effective_status"] = memory_status(state, record)
         if record['kind'] in {'draft', 'list', 'answer', 'meal', 'outfit'}:
             record['evidence_status'] = 'current' if all(state['records'].get(ref['id'], {}).get('revision') == ref['revision']
                 for ref in refs(record) + record['data'].get('used_memories', [])) else 'changed'
-    jobs = [{k: j.get(k) for k in ("id", "kind", "space", "state", "error", "result_id", "source_ids", "partial", "context_invalidated", "created_at")}
+    jobs = [{**{k: j.get(k) for k in ("id", "kind", "space", "state", "error", "result_id", "source_ids", "partial", "context_invalidated", "created_at")},
+             **({k: j[k] for k in ('source_revision', 'action_results')} if 'action_results' in j else {})}
             for key, j in state["jobs"].items() if j.get("kind") != 'thought_association' and j.get("space") in device["spaces"] and (job_ids is None or key in job_ids)]
     return {"protocol": "preview-1", "center_id": state["center_id"], "seq": state["seq"],
             "spaces": device["spaces"], "records": records, "jobs": jobs,
@@ -595,9 +613,11 @@ def queue_job(state, device_id, value, *, internal=False):
     require(value["kind"] in {"chat", "extract", "writing", "checklist", "proactive", "recall", 'thought_association'})
     require(value['kind'] != 'thought_association' or internal, 'INTERNAL_JOB_ONLY', 403)
     options = value.get("options", {})
-    fields(options, [], ["scenario", "purpose", "digital_self"])
+    fields(options, [], ["scenario", "purpose", "digital_self", "compound_action"])
     require(type(options.get('digital_self', False)) is bool)
     require(not options.get('digital_self') or value['kind'] == 'chat')
+    require('compound_action' not in options or value['kind'] == 'chat' and
+            not options.get('digital_self') and options['compound_action'] in ('create_event', 'create_note'))
     from .features import SCENARIOS
     require(options.get("scenario", "general") in SCENARIOS)
     require(options.get("purpose", "todo") in {"todo", "shopping", "packing", "meal"})
@@ -620,15 +640,23 @@ def queue_job(state, device_id, value, *, internal=False):
     source = state["records"][ref["id"]]
     require(visible(source, state["devices"][device_id]), "NOT_FOUND", 404)
     config = state["model"]
-    require(config is not None, "MODEL_NOT_CONFIGURED", 409)
-    config['spaces'] = normalize_spaces(config['spaces'])
-    role = 'proactive' if value['kind'] == 'thought_association' else (
-        'chat' if value['kind'] in {'writing', 'checklist', 'recall'} else value['kind'])
-    require(source["space"] in config["spaces"] and role in config["roles"], "MODEL_SCOPE_DENIED", 403)
+    compound = None
+    if value['kind'] == 'chat' and not options.get('digital_self'):
+        from .compound_chat import actions
+        compound = actions(source, state['preferences'])
+    require('compound_action' not in options or compound is not None, 'SOURCE_INVALIDATED', 409)
+    if not compound:
+        require(config is not None, "MODEL_NOT_CONFIGURED", 409)
+        config['spaces'] = normalize_spaces(config['spaces'])
+        role = 'proactive' if value['kind'] == 'thought_association' else (
+            'chat' if value['kind'] in {'writing', 'checklist', 'recall'} else value['kind'])
+        require(source["space"] in config["spaces"] and role in config["roles"], "MODEL_SCOPE_DENIED", 403)
     job_id = uid()
     state["jobs"][job_id] = dict(id=job_id, kind=value["kind"], source_ids=[source["id"]],
         source_revision=source["revision"], space=source["space"], state="queued", error=None, options=options,
         result_id=None, created_at=now(), device_id=device_id, model_hash=hashlib.sha256(canonical(config)).hexdigest())
+    if compound:
+        state['jobs'][job_id]['compound_chat'] = True
     result = {"job_id": job_id, "state": "queued"}
     state["receipts"][key] = {"hash": hashed, "result": result, "space": source["space"], 'created_at': now()}
     return result

@@ -3,7 +3,7 @@ import copy
 from datetime import datetime, timezone
 from typing import Any
 
-from .domain import Problem, fields, require, string, forgotten_history
+from .domain import Problem, deletion_space, fields, require, string, forgotten_history
 from .vault import now, uid
 from .spaces import normalize_space, normalize_spaces
 
@@ -11,6 +11,7 @@ KINDS = {'archive_note', 'letter', 'legacy_grant'}
 VISIBILITIES = {'private', 'future_self', 'designated'}
 ORIGINAL_KINDS = {'message', 'journal', 'memory', 'document', 'event', 'project',
                   'goal', 'vision', 'review', 'context'}
+REVISION_HISTORY_LIMIT = 20
 
 
 def validate_photo_preview(photo, *, max_dimension=640):
@@ -174,6 +175,16 @@ def remember_revision(state, old):
     if not any(r['revision'] == old['revision'] for r in history):
         history.append(dict(revision=old['revision'], at=stamp(old), revised_at=now(), text=text(old),
                             sources=copy.deepcopy(old['data'].get('sources', []))))
+        del history[:-REVISION_HISTORY_LIMIT]
+
+
+def trim_revisions(state):
+    histories = state['private_items'].get('archive_history', {})
+    for identifier in list(histories):
+        if identifier not in state['records']:
+            del histories[identifier]
+        else:
+            del histories[identifier][:-REVISION_HISTORY_LIMIT]
 
 
 def forget_revision(state, identifiers):
@@ -221,7 +232,7 @@ def due_letters(state, clock):
         if r['kind'] != 'letter' or r['id'] in delivered or instant(r['data']['open_at']) > clock: continue
         identifier = 'letter-reminder:' + r['id']
         # A phone-edited (done/dismissed) reminder or a deletion tombstone is the user's decision: never recreate it.
-        if identifier not in state['records'] and identifier not in state.get('deleted', {}):
+        if identifier not in state['records'] and deletion_space(state, identifier) is None:
             state['records'][identifier] = dict(id=identifier, kind='reminder', space=r['space'], mode='normal',
                 revision=1, updated_at=clock.isoformat(), data=dict(text='写给未来：有一封信到了约定日期，请到人生档案查看。',
                 due_at=instant(r['data']['open_at']).isoformat(), status='pending'))

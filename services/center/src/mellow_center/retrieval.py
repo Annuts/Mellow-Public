@@ -159,7 +159,8 @@ def eligible_records(state, space, purpose='recall', *, scenario=None, chat=Fals
                    for ref in r['data']['sources']}
         if blocked:
             blocked = dependent_ids(state, blocked)
-    records = [r for r in state['records'].values() if normalize_space(r['space']) == space and r['id'] not in blocked]
+    records = [r for r in state['records'].values() if normalize_space(r['space']) == space
+               and r['id'] not in blocked and not r['id'].startswith('project-pref-')]
     if purpose != 'recall':
         records = [r for r in records if r['mode'] == 'normal' and (
             (r['kind'] == 'message' and r['data']['role'] == 'user') or

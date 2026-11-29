@@ -22,7 +22,7 @@ from email.parser import Parser
 from email.utils import parseaddr, parsedate_to_datetime
 from typing import Any, TypedDict
 
-from .domain import Problem, validate_record
+from .domain import Problem, deletion_space, validate_record
 from .maintenance import log_event
 from .vault import canonical, clear_indexes
 
@@ -354,7 +354,7 @@ def draft_record(item, instant: datetime) -> Json:
 
 def _add(state, record) -> bool:
     """Create only: never overwrite an edit, never revive a tombstoned item."""
-    if record['id'] in state['records'] or record['id'] in state['deleted']:
+    if record['id'] in state['records'] or deletion_space(state, record['id']) is not None:
         return False
     try:
         validate_record(state, record)

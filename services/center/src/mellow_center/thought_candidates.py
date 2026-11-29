@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from fastapi import Request
 
 from .domain import Problem, require
+from .life_system import project_handoff_time
 from .thought_contract import thought_id
 from .vault import canonical, now
 
@@ -37,6 +38,9 @@ PROMPT = ('你是小满的中枢联想器，寻找有价值的新联系、自然
     'proposal 只允许这些非事实句：' + '、'.join(sorted(PROPOSALS)) + '。'
     'wake 白名单 time/city/arrive_home/arrive_work/weather/headline/record/open/chat/absence；'
     'time params.value 在现在到 horizon_until 内；尽量为未来24至36小时的可行动机会提前排 time wake，'
+    '新场景带 scene {"anchor_id":"有日期的日程或待办ID","purpose":"prepare|review|continue","link_quote":"共同主题的逐字短语"}。'
+    '引用锚点及一到三个辅助记录，例如近期活动、未完成清单项、项目最新进展。相同 project_id 可省略 link_quote；否则每个所引记录的引文都须有该短语。'
+    '使用真实 at 与关系；找不到可行动关系就返回零条。'
     '没有依据不制造机会。city/headline 的 value 必须出自引文；weather.value 只可 rain/sun；'
     'record 用 params.id 和 value=done/completed/active；其余空 params。'
     'direction 只能取：' + '、'.join(sorted(DIRECTIONS)) + '。'
@@ -62,7 +66,7 @@ def store_for(state, actor):
         {'grant': None, 'cursor': 0, 'candidates': {}, 'events': {}, 'slots': {}, 'reservations': {}})
 
 
-def source_access(state, record, actor, grant, instant=None, visiting=None):
+def source_access(state, record, actor, grant, instant=None, visiting=None, *, current_handoffs=True):
     instant = instant or now()
     device = state['devices'].get(actor)
     if (not grant or not grant.get('enabled', True) or stamp(grant['expires_at']) <= stamp(instant)
@@ -78,11 +82,23 @@ def source_access(state, record, actor, grant, instant=None, visiting=None):
         return False
     if record['kind'] == 'context' and not (data.get('ai') is True and data.get('sync') is True):
         return False
+    handoff = project_handoff_time(record) if current_handoffs else None
+    project = _project_identity(state, record) if handoff else None
+    if project and any(other['id'] != record['id'] and other['space'] == 'personal' and other['mode'] == 'normal'
+            and (at := project_handoff_time(other)) and (at, other['id']) > (handoff, record['id'])
+            and _project_identity(state, other) == project for other in state['records'].values()):
+        return False
     if record['kind'] == 'message' and (data.get('role') != 'user' or data.get('origin')):
         return False
     if record['kind'] == 'memory' and data.get('status') != 'active':
         return False
-    if record['kind'] in {'letter', 'legacy_grant', 'attachment', 'archive_note'}:
+    if record['kind'] not in {'message','memory','context','journal','event','task','goal','project','list','activity'}:
+        return False
+    if record['kind'] == 'activity' and data.get('category') != 'exercise':
+        return False
+    if record['kind'] in {'task','goal','project'} and (data.get('status') != 'active' or data.get('completed_at')):
+        return False
+    if record['kind'] == 'event' and data.get('status') in {'cancelled','done','completed'}:
         return False
     # Derived records cannot launder revoked underlying evidence.
     visiting = set() if visiting is None else visiting
@@ -93,7 +109,8 @@ def source_access(state, record, actor, grant, instant=None, visiting=None):
     if not isinstance(sources, list) or not isinstance(used, list):
         return False
     return all(isinstance(r, dict) and isinstance(r.get('id'), str) and
-               source_access(state, state['records'].get(r['id']), actor, grant, instant, visiting)
+               source_access(state, state['records'].get(r['id']), actor, grant, instant, visiting,
+                             current_handoffs=current_handoffs)
                and state['records'][r['id']]['revision'] == r.get('revision')
                for r in sources + used)
 
@@ -180,7 +197,7 @@ def put_grants(state, actor, value):
     # Validate every reference before replacing anything, but empty grants always revoke.
     for ref in ([] if revoking else value['records']):
         require(source_access(state, state['records'].get(ref['id']), actor,
-                {**value, 'enabled': True}), 'SOURCE_NOT_GRANTED', 403)
+                {**value, 'enabled': True}, current_handoffs=False), 'SOURCE_NOT_GRANTED', 403)
     adopting = not revoking and (owner['owner'] is None or not previous
         or not previous.get('enabled', True) or not previous['records'])
     if not revoking:
@@ -251,6 +268,49 @@ def _excerpt(record, path, text, ref_type='record') -> dict[str, Any]:
             'content_hash': thought_id(record['data']), 'path': path, 'quote': text[:500]}
 
 
+def _project_identity(state, record):
+    parent = state['records'].get(record['data'].get('parent_id'))
+    rows = [record]
+    if parent and parent['kind'] == 'project' and parent['space'] == record['space']:
+        rows.append(parent)
+    for row in rows:
+        bindings = [key for key, ids in state.get('connector_project_bindings', {}).items() if row['id'] in ids]
+        if len(bindings) == 1:
+            return 'repo-' + bindings[0]
+        tags = row['data'].get('tags', [])
+        left = next((t[3:] for t in tags if t.startswith('pa:') and len(t) == 35), None)
+        right = next((t[3:] for t in tags if t.startswith('pb:') and len(t) == 35), None)
+        if left and right and re.fullmatch('[a-f0-9]{64}', left + right):
+            return 'repo-' + left + right
+    return record['id'] if record['kind'] == 'project' else record['data'].get('parent_id')
+
+
+def _record_excerpts(state, record, category):
+    data, kind = record['data'], record['kind']
+    fields = ('start', 'start_at', 'date') if kind == 'event' else ('due_on', 'due_at', 'date', 'start_at')
+    at = next(((key, data[key]) for key in fields if isinstance(data.get(key), str) and data[key]), None)
+    metadata = {'source_kind': kind}
+    if at:
+        metadata.update(at=at[1], at_path='data.' + at[0])
+    project = _project_identity(state, record)
+    if project:
+        metadata['project_id'] = project
+    text_fields = [(key, data[key]) for key in ('text', 'title', 'body')
+                   if isinstance(data.get(key), str) and data[key].strip()]
+    if category != 'excerpts' or kind not in {'task', 'project', 'goal', 'context'}:
+        text_fields = text_fields[:1]
+    if category == 'excerpts' and kind == 'project':
+        text_fields.extend((key, data[key]) for key in ('progress_note', 'next_step')
+                           if isinstance(data.get(key), str) and data[key].strip())
+    if category == 'excerpts' and kind == 'list':
+        pending = [(f'items.{i}.text', item['text'][:120]) for i, item in enumerate(data.get('items', [])[:100])
+                   if isinstance(item, dict) and item.get('done') is False and isinstance(item.get('text'), str)]
+        text_fields.extend(pending[:3])
+    for key, value in text_fields:
+        if not re.search(r'[-+]?\d{1,3}\.\d{3,}\s*[,，;；/]\s*[-+]?\d{1,3}\.\d{3,}', value):
+            yield {**_excerpt(record, 'data.' + key, value), **metadata}
+
+
 def build_life_summary(state, actor, instant=None):
     instant = instant or now()
     store = store_for(state, actor)
@@ -268,7 +328,7 @@ def build_life_summary(state, actor, instant=None):
         for record in sorted(rows, key=lambda r: (r['updated_at'], r['id']), reverse=True):
             data, kind = record['data'], record['kind']
             if category == 'next_7_days':
-                due = data.get('start_at') or data.get('due_at') or data.get('date')
+                due = data.get('start') or data.get('start_at') or data.get('due_on') or data.get('due_at') or data.get('date')
                 if not isinstance(due, str) or not instant[:10] <= due[:10] <= (stamp(instant) + timedelta(days=7)).date().isoformat():
                     continue
             elif category == 'open_tasks' and not (kind == 'task' and data.get('status') not in {'done', 'completed', 'cancelled'}):
@@ -277,14 +337,11 @@ def build_life_summary(state, actor, instant=None):
                 continue
             elif category == 'recent_chat_topics' and kind != 'message':
                 continue
-            field = next((key for key in ('text', 'title', 'body') if isinstance(data.get(key), str) and data[key].strip()), None)
-            if not field:
-                continue
-            excerpt = _excerpt(record, 'data.' + field, data[field])
-            if len(canonical(selected + [excerpt])) > limit:
-                continue
-            selected.append(excerpt)
-            dependencies[record['id']] = record['revision']
+            for excerpt in _record_excerpts(state, record, category):
+                if len(canonical(selected + [excerpt])) > limit:
+                    continue
+                selected.append(excerpt)
+                dependencies[record['id']] = record['revision']
         summary[category] = selected
     # Trend only after three distinct granted dates; never infer emotion from silence.
     moods = [{**_excerpt(r, 'data.mood', r['data']['mood'][:60]), 'date': r.get('occurred_at', r['updated_at'])[:10]}
@@ -362,7 +419,10 @@ def prepare_job(state, job):
     require(dependencies, 'NO_GRANTED_SOURCES')
     fingerprint = thought_id(summary)
     store = store_for(state, job['device_id'])
-    require(not any(r['summary_hash'] == fingerprint for r in store['reservations'].values()), 'DUPLICATE_THOUGHT_SUMMARY')
+    require(not any(r['summary_hash'] == fingerprint and not (
+        r.get('status') == 'retryable_http' and job['thought_trigger'] == 'scheduled'
+        and r.get('slot') != job.get('thought_slot'))
+        for r in store['reservations'].values()), 'DUPLICATE_THOUGHT_SUMMARY')
     from .usage import budget_day
     day = budget_day(state)
     payload = {**summary, 'now': now(), 'horizon_until': (stamp(now()) + timedelta(hours=36)).isoformat()}
@@ -375,7 +435,8 @@ def prepare_job(state, job):
     require(state['budgets'].get(day, 0) < config['daily_limit'], 'BUDGET_EXCEEDED')
     state['budgets'][day] = state['budgets'].get(day, 0) + 1
     store['reservations'][job['id']] = {'day': day, 'summary_hash': fingerprint, 'trigger': job['thought_trigger'],
-        'reserved_tokens': estimated, 'status': 'reserved', 'usage_id': 'job:' + job['id']}
+        'reserved_tokens': estimated, 'status': 'reserved', 'usage_id': 'job:' + job['id'],
+        'slot': job.get('thought_slot')}
     store['reservations'] = dict(list(store['reservations'].items())[-120:])
     job.update(thought_summary=summary, source_ids=list(dependencies))
     source = state['records'][job['source_ids'][0]]
@@ -405,7 +466,7 @@ def _validate_wake(raw, excerpts, instant) -> dict[str, Any]:
 
 def validate_candidate(row, summary, space='personal', instant=None) -> dict[str, Any]:
     instant = instant or now()
-    require(isinstance(row, dict) and set(row) <= {'topic_key', 'occurrence_key', 'direction', 'layer', 'segments', 'wake'}
+    require(isinstance(row, dict) and set(row) <= {'topic_key', 'occurrence_key', 'direction', 'layer', 'segments', 'wake','scene'}
             and {'topic_key', 'occurrence_key', 'segments', 'wake'} <= set(row), 'INVALID_THOUGHT_CANDIDATE')
     require(all(isinstance(row[k], str) and 0 < len(row[k]) <= 128 for k in ('topic_key', 'occurrence_key')),
             'INVALID_THOUGHT_CANDIDATE')
@@ -431,7 +492,10 @@ def validate_candidate(row, summary, space='personal', instant=None) -> dict[str
                     and segment['quote'] in r['quote']), None)
         if ref is None:
             raise Problem('INVALID_THOUGHT_EVIDENCE')
-        evidence.append({**ref, 'quote': segment['quote'], 'role': 'basis'})
+        evidence.append({**{key: ref[key] for key in ('type', 'id', 'revision', 'content_hash', 'path')},
+                         'quote': segment['quote'], 'role': 'basis'})
+        if row.get('scene') is not None:
+            evidence[-1].update({key: ref[key] for key in ('source_kind','project_id','at','at_path') if key in ref})
         if ref['type'] == 'record':
             source_texts.append(ref['quote'])
         clean.append(copy.deepcopy(segment))
@@ -445,17 +509,47 @@ def validate_candidate(row, summary, space='personal', instant=None) -> dict[str
         s['type'] == 'proposal' and s['text'] in SCHEDULING_PROPOSALS for s in clean))), 'WISH_WITHOUT_TIME')
     expiry = (stamp(instant) + timedelta(hours=36)).isoformat()
     # Match Thought.fromJson: hash raw wake, then supply its generated ID/defaults.
-    identifier = thought_id([space, row['topic_key'], row['occurrence_key'], evidence, wake])
+    topic, occurrence = row['topic_key'], row['occurrence_key']
+    scene = row.get('scene')
+    identity_evidence = evidence
+    if scene is not None:
+        require(isinstance(scene, dict) and set(scene) <= {'anchor_id','purpose','link_quote'} and
+                scene.get('purpose') in ('prepare','review','continue'), 'INVALID_THOUGHT_SCENE')
+        refs = [r for r in evidence if r['type'] == 'record']
+        ids = {r['id'] for r in refs}
+        anchor = next((r for r in refs if r['id'] == scene.get('anchor_id') and 'at' in r), None)
+        require(2 <= len(ids) <= 4 and anchor and anchor['source_kind'] in ('event','task'), 'INVALID_THOUGHT_SCENE')
+        assert anchor is not None
+        try:
+            at = datetime.fromisoformat(anchor['at'])
+            at = at if at.tzinfo else at.replace(tzinfo=ZoneInfo('Asia/Shanghai'))
+        except (ValueError, TypeError):
+            raise Problem('INVALID_THOUGHT_SCENE') from None
+        require(stamp(instant) - timedelta(days=1) <= at <= stamp(instant) + timedelta(days=7),
+                'INVALID_THOUGHT_SCENE')
+        projects = {r['project_id'] for r in refs if 'project_id' in r}
+        linked = len(projects) == 1 and all(r.get('project_id') in projects for r in refs)
+        phrase = scene.get('link_quote')
+        require(len(projects) <= 1 and (linked or isinstance(phrase, str) and 2 <= len(phrase.strip()) <= 40
+                and re.search(r'[\u4e00-\u9fffa-zA-Z]', phrase)
+                and all(any(r['id'] == identifier and phrase.lower() in r['quote'].lower() for r in refs)
+                        for identifier in ids)), 'INVALID_THOUGHT_SCENE')
+        topic = 'scene:' + thought_id([space, next(iter(projects)) if linked else phrase.lower()])
+        occurrence = 'scene:' + thought_id([space, scene['anchor_id'], scene['purpose'], anchor['at']])
+        identity_evidence = sorted(evidence, key=thought_id)
+    identifier = thought_id([space, topic, occurrence, identity_evidence, wake])
     wake.update(id='wake:' + identifier, status='waiting', expires_at=expiry)
     if 'value' in wake['params']:
         wake['value'] = wake['params']['value']  # Compatible with pre-S4 rule readers.
     return {'schema_version': 2, 'id': identifier, 'space': space, 'producer': 'hub_model', 'origin': 'hub',
-        'producer_key': row['topic_key'], 'topic_key': row['topic_key'], 'occurrence_key': row['occurrence_key'],
+        'producer_key': topic, 'topic_key': topic, 'occurrence_key': occurrence,
+        **({'scene': copy.deepcopy(scene)} if scene is not None else {}),
         'direction': row.get('direction', '线索延续'), 'layer': row.get('layer', 'mine'), 'status': 'waiting',
         'text': ''.join(rendered), 'segments': clean, 'speech_act': 'suggestion', 'guess': True,
         'evidence': evidence, 'requirements': ['CURRENT_CONSENT', 'CURRENT_SOURCES', 'PHONE_ARBITRATION'],
         'wake': wake, 'next_step': {'kind': 'chat', 'label': '愿意时聊聊'},
         'priority_class': 2 if row.get('layer') == 'world' else 3,
+        'timely': wake['kind'] == 'time',
         'timely_until': expiry, 'allowed_channels': ['bubble', 'chat', 'inbox', 'notification'],
         'why': {'code': 'SOURCE_CONNECTION', 'evidence_refs': [r['id'] for r in evidence]},
         'stop_rules': ['SOURCE_INVALIDATED', 'CONSENT_REVOKED', 'EXPIRED'],
@@ -475,7 +569,9 @@ def apply(state, job, output):
             thought = validate_candidate(row, job['thought_summary'], job['space'])
             validated += 1
             existing = store['candidates'].get(thought['id'])
-            if existing:
+            if existing or thought.get('scene') and any(
+                    t['occurrence_key'] == thought['occurrence_key'] and t['status'] in {'waiting','awake'}
+                    for t in store['candidates'].values()):
                 continue  # Never resurrect the same cancelled/expired occurrence.
             require(sum(2 for t in store['candidates'].values() if t['status'] in {'waiting', 'awake'}) + 2 <= 50,
                     'THOUGHT_POOL_CAPACITY')
@@ -489,6 +585,7 @@ def apply(state, job, output):
             # One malformed candidate must not discard its siblings.
     if validated or not output['thoughts']:
         store['last_success_at'] = now()
+        store['last_result'] = {'at': store['last_success_at'], 'generated': len(accepted)}
     job.update(candidate_ids=accepted, rejected_candidates=rejected)
     finish_reservation(state, job, 'completed')
     job.pop('thought_summary', None)
@@ -556,6 +653,7 @@ def candidates(state, actor, after=0) -> dict[str, Any]:
     return {'schema_version': 1, 'candidates': copy.deepcopy(rows[:25]),
             'cursor': rows[24]['cursor'] if len(rows) > 25 else store['cursor'], 'has_more': len(rows) > 25,
             'delivery_owner': actor, 'last_success_at': store.get('last_success_at'),
+            'last_result': store.get('last_result'),
             'learning': thought_weight_suggestions(learning_view(state, actor))}
 
 
@@ -592,7 +690,7 @@ def schedule(state, instant=None):
     result = queue_job(state, actor, {'operation_id': operation, 'kind': 'thought_association',
         'source_id': source['id'], 'source_revision': source['revision']}, internal=True)
     job = state['jobs'][result['job_id']]
-    job.update(authorization_version=grant['authorization_version'], thought_trigger=trigger,
+    job.update(authorization_version=grant['authorization_version'], thought_trigger=trigger, thought_slot=slot,
                source_ids=[r['id'] for r in sources if source_access(state, r, actor, grant, instant)])
     store['slots'][slot] = result['job_id']
     store['slots'] = dict(list(store['slots'].items())[-64:])

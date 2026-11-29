@@ -24,7 +24,7 @@ from fastapi import Request
 
 from .domain import Problem, require
 
-USER_AGENT = "Mellow/0.6 public-data (https://github.com/Annuts/Mellow-Public)"
+USER_AGENT = "Mellow/0.6 public-data (https://github.com/mekhicode/Mellow)"
 MAX_PAGE = 2 * 1024 * 1024
 
 

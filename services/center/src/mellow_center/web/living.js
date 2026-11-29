@@ -3,7 +3,10 @@ views.living='生活';
 const livingKinds={event:'日历',reminder:'提醒',habit:'习惯',list:'清单',journal:'日记',activity:'运动与饮水',pantry:'食材库存',recipe:'菜谱',food_profile:'饮食与厨具',meal:'餐次',wardrobe:'衣橱',outfit:'搭配'};
 let livingKind='all';
 const shanghaiDay=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
-const beijingInput=iso=>new Date(new Date(iso).getTime()+8*3600000).toISOString().slice(0,16);
+const beijingInput=iso=>{
+  if(!iso)return '';
+  return new Date(new Date(iso).getTime()+8*3600000).toISOString().slice(0,16);
+};
 const beijingISO=value=>{if(!value)throw new Error('请填写完整时间。');return new Date(value+':00+08:00').toISOString();};
 function livingDefaults(kind) {
   const today=shanghaiDay(),now=new Date().toISOString();
@@ -126,10 +129,29 @@ function livingForm(kind, original=null) {
   })));
   const dialog=$('editor'),generation=++editorGeneration,current=()=>generation===editorGeneration&&dialog.open;
   const error=node('p',{class:'form-error',role:'alert'}),save=node('button',{type:'submit',class:'primary'},'保存');
-  const close=button('取消',()=>dialog.close(),'quiet');let command;
+  let command, pantrySaveUnconfirmed=false;
+  const closeForm=()=>{
+    if(!pantrySaveUnconfirmed){dialog.close();return;}
+    confirmAction('关闭并核对库存？',
+      '这次保存可能已经生效。关闭后会刷新库存，请核对这一笔是否已保存，再决定是否新增或编辑。',
+      async()=>{if(current()){dialog.close();await refresh();}},
+      {label:'关闭并刷新'});
+  };
+  const close=button('取消',closeForm,'quiet');
+  if(batchEditor){
+    const onCancel=event=>{
+      if(!current()||(!save.disabled&&!pantrySaveUnconfirmed))return;
+      event.preventDefault();
+      if(!save.disabled)closeForm();
+    };
+    dialog.addEventListener('cancel',onCancel);
+    dialog.addEventListener('close',()=>dialog.removeEventListener('cancel',onCancel),{once:true});
+  }
   const form=node('form',{},...content,error,rowActions(close,save));
   form.addEventListener('submit',async event=>{
-    event.preventDefault();error.textContent='';
+    event.preventDefault();
+    if(batchEditor&&save.disabled)return;
+    error.textContent='';
     try {
       if(!command){
         const next={...data};
@@ -153,7 +175,23 @@ function livingForm(kind, original=null) {
       save.disabled=true;close.disabled=true;form.querySelectorAll('input,select,textarea').forEach(e=>e.disabled=true);
       if(batchEditor)batchEditor.box.querySelectorAll('button').forEach(e=>e.disabled=true);
       await write(null,'put',command);if(current())dialog.close();await refresh();toast('已保存，获准设备下次同步时可见。');
-    }catch(e){if(!current())return;error.textContent=e.message;if(e.status&&e.status<500){command=null;form.querySelectorAll('input,select,textarea').forEach(e=>e.disabled=false);}else if(!command){form.querySelectorAll('input,select,textarea').forEach(e=>e.disabled=false);}else{error.textContent+=' 将按原编号重试。';save.textContent='重试同一次保存';}}
+    }catch(e){
+      if(!current())return;
+      if(batchEditor&&command){
+        // A rejection of a later retry does not resolve an earlier lost receipt.
+        pantrySaveUnconfirmed ||= !e.status||e.status===408||e.status>=500;
+        if(pantrySaveUnconfirmed){
+          error.textContent='库存保存结果尚未确认。可按原编号重试，或关闭并刷新库存核对。';
+          save.textContent='重试同一次保存';
+          close.textContent='关闭并核对';
+          return;
+        }
+      }
+      error.textContent=batchEditor&&e.status===429?'请求太频繁，请稍后再保存。':e.message;
+      if(e.status&&e.status<500){command=null;form.querySelectorAll('input,select,textarea').forEach(e=>e.disabled=false);}
+      else if(!command){form.querySelectorAll('input,select,textarea').forEach(e=>e.disabled=false);}
+      else{error.textContent+=' 将按原编号重试。';save.textContent='重试同一次保存';}
+    }
     finally{save.disabled=false;close.disabled=false;if(batchEditor&&!command){batchEditor.box.querySelectorAll('button').forEach(e=>e.disabled=false);batchEditor.lockSummary();save.textContent='保存';}}
   });
   $('editor-content').replaceChildren(node('h2',{},`${original?'编辑':'新增'}${livingKinds[kind]}`),form);if(!dialog.open)dialog.showModal();

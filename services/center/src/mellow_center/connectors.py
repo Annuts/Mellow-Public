@@ -7,7 +7,7 @@ from typing import Any
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
-from .domain import Problem, fields, require, string
+from .domain import Problem, deletion_space, fields, require, string
 from .features import DEFAULT_TIMEZONE, timestamp
 from .vault import now
 from .spaces import normalize_space, normalize_spaces
@@ -65,7 +65,7 @@ def calendar_preview(state, device, payload):
             if payload['space'] == 'personal':
                 for alias in ('personal', 'life', 'work'):
                     candidate = 'calendar-' + hashlib.sha256((alias+'\0'+calendar_id+'\0'+source_id).encode()).hexdigest()
-                    if candidate in state['records'] or candidate in state['deleted']:
+                    if candidate in state['records'] or deletion_space(state, candidate) is not None:
                         identifier = candidate
                         break
             require(identifier not in seen, 'DUPLICATE_SOURCE'); seen.add(identifier)
@@ -79,7 +79,7 @@ def calendar_preview(state, device, payload):
                 end=end.astimezone(timezone.utc).isoformat(), all_day=all_day,
                 location=ical_text(values.get('LOCATION', ({}, ''))[1]), status=status, origin='ical:'+identifier)
             string(data['text'], 500); require(len(data['location']) <= 500)
-            require(identifier not in state['deleted'], 'DELETED_OBJECT')
+            require(deletion_space(state, identifier) is None, 'DELETED_OBJECT')
             old = state['records'].get(identifier)
             if old:
                 if old['data'] == data: duplicates += 1; continue

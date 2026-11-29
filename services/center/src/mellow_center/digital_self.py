@@ -31,14 +31,15 @@ def style_due(state, clock=None):
             examples=[dict(id=r['id'], revision=r['revision'], quote=text(r)[:160]) for r in originals[:8]])
 
 
-def context(state, question, space, *, exclude=None, allowed_ids=None):
+def context(state, question, space, *, exclude=None, allowed_ids=None, period=None):
     space = normalize_space(space)
     from .retrieval import search
     string(question, 256)
     # Use the public hybrid retrieval function. Intersect before anything reaches a model.
     view = dict(state)
     view['records'] = {k: r for k, r in state['records'].items() if r['space'] == space and
-                       eligible(state, r) and k != exclude and (allowed_ids is None or k in allowed_ids)}
+                       eligible(state, r) and k != exclude and (allowed_ids is None or k in allowed_ids)
+                       and (period is None or stamp(r).startswith(period))}
     matches = search(view, question, space, 'recall', limit=20)
     candidates = []
     for r in matches:
@@ -121,7 +122,12 @@ def router(vault):
 
     @api.post('/digital-self')
     async def chat(request: Request):
-        value = await body(request, 8000); fields(value, ['question', 'space'], ['grant_id'])
+        value = await body(request, 8000); fields(value, ['question', 'space'], ['grant_id', 'period'])
+        period = value.get('period')
+        if period is not None:
+            from re import fullmatch
+            require(isinstance(period, str) and fullmatch(r'[0-9]{4}(?:-(?:0[1-9]|1[0-2]))?', period),
+                    'INVALID_ARCHIVE_PERIOD')
         def prepare():
             with vault.transaction(bump_revision=False) as state:
                 actor, device = identity(state, request)
@@ -133,7 +139,7 @@ def router(vault):
                     audit(state, actor, 'grant.digital_self_read', grant['id'])
                 else:
                     require(value['space'] in device['spaces'], 'PERMISSION_REVOKED', 403)
-                messages, candidates = context(state, value['question'], value['space'], allowed_ids=allowed)
+                messages, candidates = context(state, value['question'], value['space'], allowed_ids=allowed, period=period)
                 config = copy.deepcopy(state['model'])
                 if candidates:
                     require(config and 'chat' in config['roles'] and value['space'] in config['spaces'], 'MODEL_SCOPE_DENIED', 403)
@@ -144,13 +150,15 @@ def router(vault):
         actor, config, key, messages, candidates = await asyncio.to_thread(prepare)
         def check():
             with vault.view() as state:
-                identity(state, request)
+                _, device = identity(state, request)
                 require(not candidates or state['model'] == config and state['credentials'].get('model', '') == key, 'MODEL_CONFIG_CHANGED', 409)
                 allowed = None
                 if value.get('grant_id'):
                     grant = state['records'].get(value['grant_id'])
                     require(grant and grant['kind'] == 'legacy_grant', 'GRANT_NOT_RELEASED', 403)
                     allowed = {e['id'] for e in granted_entries(state, grant, actor)}
+                else:
+                    require(value['space'] in device['spaces'], 'PERMISSION_REVOKED', 403)
                 for r in candidates:
                     live = state['records'].get(r['id'])
                     require(live and live['revision'] == r['revision'] and eligible(state, live) and

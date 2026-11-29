@@ -70,16 +70,21 @@ def prune(vault, clock=None):
         audit = state.get('admin_audit', [])
         state['admin_audit'] = [entry for entry in audit if entry.get('at', instant.isoformat()) >= cutoff][-5000:]
         state['security_events'] = [entry for entry in state.get('security_events', []) if entry.get('at', '') >= cutoff][-1000:]
+        if 'legacy_audit' in state:
+            from .legacy import AUDIT_LIMIT
+            state['legacy_audit'] = [entry for entry in state['legacy_audit'] if entry.get('at', '') >= cutoff][-AUDIT_LIMIT:]
         devices = [d for d in state['devices'].values() if not d['revoked'] and d['expires_at'] > instant.isoformat()]
         compacted = False
         for key, tombstone in list(state['deleted'].items()):
-            if tombstone.get('memory_source_ids'):
-                # This is durable consent/forgetting policy, not merely a sync
-                # receipt. Acknowledging deletion must never re-enable its sources.
+            if tombstone.get('memory_source_ids') or tombstone.get('memory_slot'):
+                # Keep the evidence and value exclusions used by personalization.
                 continue
             revision = tombstone.get('store_revision')
             acknowledged = revision is not None and devices and all(d.get('ack_revision', -1) >= revision for d in devices)
             if acknowledged or tombstone['deleted_at'] < cutoff:
+                # Older versions discarded this evidence. IDs absent from both
+                # the vault and available backups cannot be reconstructed.
+                state['compacted_deletions'][key] = {'space': tombstone['space']}
                 del state['deleted'][key]
                 removed += 1
                 compacted = True
@@ -94,6 +99,8 @@ def prune(vault, clock=None):
         for identifier in list(dependencies):
             if identifier not in state['records']:
                 del dependencies[identifier]
+        from .archive import trim_revisions
+        trim_revisions(state)
         profile_changed = False
         try:
             from .profile_consolidation import consolidate_due
@@ -115,9 +122,13 @@ def prune(vault, clock=None):
     return removed
 
 
+class BackupFailed(RuntimeError):
+    """Redacted reason code; the backup receipt already records the failure."""
+
+
 def automatic_backup(vault, clock=None):
     with vault.view() as current:
-        state = {key: current.get(key) for key in ('backup_policy', 'last_backup', 'credentials', 'owner_id')}
+        state = {key: current.get(key) for key in ('backup_policy', 'last_backup', 'credentials', 'owner_id', 'backup_files')}
     state['last_backup'] = state['last_backup'] or {}
     policy = state.get('backup_policy')
     if not policy or not policy.get('enabled'):
@@ -125,6 +136,9 @@ def automatic_backup(vault, clock=None):
     instant = clock or datetime.now(timezone.utc)
     retry = state.get('last_backup', {}).get('retry_after')
     if retry and instant < datetime.fromisoformat(retry):
+        if state['last_backup'].get('state') == 'failed':
+            # Keep the worker step failed until a later attempt succeeds.
+            raise BackupFailed('BACKUP_FAILED_CHECK_DESTINATION')
         return
     local = instant.astimezone(ZoneInfo(policy['timezone']))
     day = local.date().isoformat()
@@ -136,47 +150,62 @@ def automatic_backup(vault, clock=None):
         destination.mkdir(parents=True, exist_ok=True, mode=0o700)
         target = destination / ('mellow-auto-' + day + '.json')
         password = state['credentials']['backup']
+        # Files this hub published; rotation never needs their (maybe old) passphrase.
+        written = set(state['backup_files'] or [])
+        reuse = False
         if target.exists():
-            # A crash after rename but before the receipt must not destroy a backup.
-            archived = open_backup(json.loads(target.read_text()), password)
-            if archived['owner_id'] != state['owner_id']:
-                raise ValueError('backup belongs to another owner')
-        else:
+            try:
+                # A crash after rename but before the receipt must not destroy a backup.
+                reuse = open_backup(json.loads(target.read_text()), password)['owner_id'] == state['owner_id']
+            except Exception as error:
+                log_event('BACKUP_ARCHIVE_UNREADABLE', 'automatic_backup', error)
+            if not reuse and str(target) not in written:
+                raise ValueError('unknown file at backup target')
+        if not reuse:
             bundle = vault.backup(password)
             fd, temporary = tempfile.mkstemp(prefix='.mellow-', suffix='.tmp', dir=destination)
             with os.fdopen(fd, 'w') as stream:
                 json.dump(bundle, stream)
                 stream.flush(); os.fsync(stream.fileno())
-            # Hard-link publication refuses overwriting a file created concurrently.
-            os.link(temporary, target)
-            os.unlink(temporary); temporary = None
+            if target.exists():
+                # Only our own earlier archive (e.g. under a previous passphrase) is replaced.
+                os.replace(temporary, target)
+            else:
+                # Hard-link publication refuses overwriting a file created concurrently.
+                os.link(temporary, target)
+                os.unlink(temporary)
+            temporary = None
             descriptor = os.open(destination, os.O_RDONLY)
             try: os.fsync(descriptor)
             finally: os.close(descriptor)
         # Validate the new archive before pruning older files.
         open_backup(json.loads(target.read_text()), password)
-        candidates = sorted(destination.glob('mellow-auto-????-??-??.json'), reverse=True)
+        written.add(str(target))
         owned = []
-        for old in candidates:
-            # Only delete same-owner archives that authenticate with this policy's key.
+        for old in sorted(destination.glob('mellow-auto-????-??-??.json'), reverse=True):
+            if str(old) in written:
+                owned.append(old)
+                continue
+            # Adopt archives from before this record only if they authenticate as ours.
             try:
-                data = open_backup(json.loads(old.read_text()), password)
-                if data['owner_id'] == state['owner_id']:
+                if open_backup(json.loads(old.read_text()), password)['owner_id'] == state['owner_id']:
                     owned.append(old)
             except Exception as error:
                 log_event('BACKUP_ARCHIVE_SKIPPED', 'backup_prune', error)
-                continue
         for old in owned[policy['keep']:]:
             old.unlink()
+        kept = sorted(str(old) for old in owned[:policy['keep']])
         with vault.transaction(bump_revision=False) as current:
             if current.get('backup_policy') == policy:
                 current['last_backup'] = {'date': day, 'finished_at': now(), 'state': 'succeeded'}
+            current['backup_files'] = sorted(set(current.get('backup_files') or []) - written | set(kept))
     except Exception as error:
         log_event('BACKUP_FAILED_CHECK_DESTINATION', 'automatic_backup', error)
         with vault.transaction(bump_revision=False) as current:
             current['last_backup'] = {'date': None, 'finished_at': now(), 'state': 'failed',
                                       'error': 'BACKUP_FAILED_CHECK_DESTINATION',
                                       'retry_after': (instant + timedelta(minutes=10)).isoformat()}
+        raise BackupFailed('BACKUP_FAILED_CHECK_DESTINATION') from None
     finally:
         if temporary:
             Path(temporary).unlink(missing_ok=True)

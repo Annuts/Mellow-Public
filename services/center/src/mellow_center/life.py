@@ -272,7 +272,8 @@ def kitchen_preview(state, device, meal_id) -> dict[str, Any]:
     plan = {'meal_id': meal_id, 'meal_revision': meal['revision'], 'recipe_revision': recipe['revision'],
             'profile_revisions': sorted((r['id'], r['revision']) for r in state['records'].values() if r['kind'] == 'food_profile' and r['space'] == meal['space']),
             'allocations': allocations, 'missing': missing, 'date': today}
-    return {**plan, 'confirmation_hash': hashlib.sha256(canonical(plan)).hexdigest()}
+    return {**plan, 'confirmation_hash': hashlib.sha256(canonical(plan)).hexdigest(),
+            'shopping_selection': True}
 
 
 def allocate_ingredients(recipe, servings, lots):
@@ -317,8 +318,9 @@ def put_internal(state, record):
 
 
 def kitchen_action(state, device, payload):
-    fields(payload, ['operation_id', 'action'], ['meal_id', 'confirmation_hash', 'consumption_id'])
+    fields(payload, ['operation_id', 'action'], ['meal_id', 'confirmation_hash', 'consumption_id', 'selected_missing'])
     operation = string(payload['operation_id'], 128); require(payload['action'] in {'cook', 'shopping', 'undo'})
+    require('selected_missing' not in payload or payload['action'] == 'shopping')
     key = 'kitchen:' + operation; hashed = hashlib.sha256(canonical(payload)).hexdigest()
     previous = state['receipts'].get(key)
     if previous:
@@ -349,10 +351,15 @@ def kitchen_action(state, device, payload):
         meal = copy.deepcopy(get(state, device, plan['meal_id'], 'meal')); space = meal['space']
         if payload['action'] == 'shopping':
             require(plan['missing'], 'NOTHING_TO_BUY', 409)
+            selection = payload.get('selected_missing', list(range(len(plan['missing']))))
+            require(isinstance(selection, list) and selection and
+                    all(type(index) is int and 0 <= index < len(plan['missing']) for index in selection)
+                    and len(set(selection)) == len(selection), 'INVALID_SHOPPING_SELECTION', 400)
+            missing = [plan['missing'][index] for index in selection]
             record_id = uid()
             record = dict(id=record_id, kind='list', space=space, mode='normal', revision=1, updated_at=now(), data={
                 'text': '采购 · ' + meal['data']['text'], 'purpose': 'shopping',
-                'items': [{'id': uid(), 'text': f"{x['name']} {x['quantity']:g} {x['unit']}（库存不足或待核对）", 'done': False} for x in plan['missing']],
+                'items': [{'id': uid(), 'text': f"{x['name']} {x['quantity']:g} {x['unit']}（库存不足或待核对）", 'done': False} for x in missing],
                 'sources': [{'id': meal['id'], 'revision': meal['revision']}]})
             put_internal(state, record); result = {'list_id': record_id}
         else:

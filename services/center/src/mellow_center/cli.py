@@ -301,15 +301,17 @@ def main():
         write_private(args.output, json.dumps(vault.backup(password)))
         print('Encrypted backup created. Keep the passphrase separately.')
     elif args.command == 'recover-empty':
-        from .api import restore_plan
+        from .api import apply_restore_deletions, restore_plan, restore_preferences
         try:
             archive = open_backup(json.loads(args.input.read_text()), getpass.getpass('Backup passphrase: '))
             with vault.transaction() as state:
-                if state['records'] or state['deleted'] or state['devices']:
+                if state['records'] or state['deleted'] or state['compacted_deletions'] or state['devices']:
                     parser.error('Recovery requires a newly initialized EMPTY center, before pairing.')
                 state['owner_id'] = archive['owner_id']
                 additions, _ = restore_plan(state, archive)
-                state['records'], state['deleted'] = additions, archive['deleted']
+                apply_restore_deletions(state, archive)
+                state['records'] = additions
+                restore_preferences(state, archive, suggestions=False)
                 state['family_spaces'] = archive.get('family_spaces',{})
                 state['usage_events'] = archive.get('usage_events',{})
                 state['seq'] += 1

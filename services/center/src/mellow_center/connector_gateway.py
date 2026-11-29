@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, Request
 from .request_body import buffer_body, sync_body
-from .domain import fields, require, string
-from .life_system import context_consented, validate
+from .domain import deletion_space, fields, require, string
+from .life_system import context_consented, project_handoff_time, validate
 from .vault import canonical, now
 from .spaces import normalize_space
 
@@ -48,6 +48,9 @@ def normalize(value):
         data = {'title':raw['title'], 'body':raw['body'], 'layer':raw.get('layer','archive'),
             'domain':raw.get('domain','general'), 'tags':raw.get('tags',[]),
             'sensitivity':'private', 'sync':True, 'ai':False}
+        stable = re.fullmatch(r'git-project-brief-([a-f0-9]{64})-(?:\d+|profile)', external_id)
+        if stable:
+            data['tags'] = [*data['tags'], *project_tags(stable[1])]
         validate({}, {'kind':'context','mode':'normal','data':data})
         items.append({'external_id':external_id, 'data':data})
     return items
@@ -62,8 +65,12 @@ def expire_batches(state, instant):
 
 
 def project_key(item):
-    match = re.fullmatch(r'project-brief-([a-f0-9]{64})-(?:\d+|profile)', item['external_id'])
+    match = re.fullmatch(r'(?:git-)?project-brief-([a-f0-9]{64})-(?:\d+|profile)', item['external_id'])
     return match.group(1) if match else None
+
+
+def project_tags(identifier):
+    return ('pa:' + identifier[:32], 'pb:' + identifier[32:])
 
 
 def stage(state, connector, value) -> dict[str, Any]:
@@ -105,6 +112,7 @@ def router(vault):
     def context(request: Request, project: str = ""):
         require(len(project) <= 160, 'INVALID_ARGUMENT')
         needle = project.strip().casefold()
+        stable = re.fullmatch(r'id:([a-f0-9]{64})', needle)
         with vault.transaction(bump_revision=False) as state:
             c = connector_identity(state, request, 'export')
             records = [r for r in state['records'].values() if context_consented(r,c['space']) and r['data']['layer'] in c['layers']]
@@ -112,18 +120,28 @@ def router(vault):
                 needle = project.strip().casefold()
                 def matches_project(record):
                     parent = state['records'].get(record['data'].get('parent_id'))
+                    if stable:
+                        bindings = state.get('connector_project_bindings', {}).get(stable[1], [])
+                        return (all(tag in record['data'].get('tags', []) for tag in project_tags(stable[1]))
+                                or record['id'] in bindings or parent is not None and parent['id'] in bindings)
+                    if any(tag.startswith('pa:') for tag in record['data'].get('tags', [])):
+                        return False
                     if parent and parent['kind'] == 'project' and parent['space'] == c['space']:
                         return needle == parent['data']['title'].strip().casefold() or needle in record['data']['title'].casefold()
                     return needle in record['data']['title'].casefold()
                 records = [r for r in records if matches_project(r)]
-                records.sort(key=lambda r: (r['updated_at'],r['id']),reverse=True)
+                def ordered(record):
+                    modified = datetime.fromisoformat(record['updated_at'])
+                    return (project_handoff_time(record) if stable else None) or modified, record['id']
+                records.sort(key=ordered,reverse=True)
             result: dict[str, Any] = {'format':'mellow-context-1', 'items':[{'id':r['id'], **{k:r['data'][k] for k in ('title','body','domain','layer')}} for r in records]}
             if project.strip() and 'active' in c['layers']:
                 for record in state['records'].values():
                     d = record['data']
                     if (record['kind'] == 'project' and record['space'] == c['space'] and record['mode'] == 'normal'
                         and d.get('share_summary') is True and d['status'] != 'archived'
-                        and d['title'].strip().casefold() == needle):
+                        and (record['id'] in state.get('connector_project_bindings', {}).get(stable[1], []) if stable
+                             else d['title'].strip().casefold() == needle)):
                         status = {'active':'进行中', 'paused':'暂停', 'done':'已完成'}[d['status']]
                         summary = '\n'.join(f'{label}：{value}' for label, value in [
                             ('项目目的', d['body']), ('状态', status), ('目前进展', d.get('progress_note')), ('下一步', d.get('next_step'))] if value)
@@ -175,7 +193,7 @@ def record_activity(state, connector, value):
     observed=timestamp(value['observed_at'])
     require(datetime.fromisoformat(observed) <= datetime.now(timezone.utc)+timedelta(minutes=5), 'INVALID_TIME_WINDOW')
     identifier='activity-'+hashlib.sha256(canonical([connector['id'],value['device'],value['tool'],value['session']])).hexdigest()
-    require(identifier not in state['deleted'],'DELETED_OBJECT',409)
+    require(deletion_space(state, identifier) is None, 'DELETED_OBJECT', 409)
     old=state['records'].get(identifier)
     import json
     if old:

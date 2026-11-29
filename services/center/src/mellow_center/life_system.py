@@ -1,10 +1,24 @@
 """Personal planning and explicitly consented context, independent of model providers."""
-from datetime import date
+from datetime import date, datetime
+import re
 
 KINDS = {'context', 'vision', 'goal', 'project', 'task', 'review'}
 PARENTS = {'goal': 'vision', 'project': 'goal', 'task': 'project', 'context': 'project'}
 DOMAINS = {'general', 'clothing', 'food', 'home', 'mobility', 'health', 'finance',
            'work', 'social', 'schedule', 'entertainment', 'learning', 'family', 'shopping', 'travel'}
+
+def project_handoff_time(record):
+    data = record['data']
+    if record['kind'] != 'context' or not re.fullmatch(r'.+ · (?:项目简介|项目交接(?: \d+)?)', data.get('title', '')):
+        return None
+    observed = re.search(r'^交接时间 · ([^\r\n]+)$', data.get('body', ''), re.MULTILINE)
+    if not observed:
+        return None
+    try:
+        reported = datetime.fromisoformat(observed[1])
+        return min(reported, datetime.fromisoformat(record['updated_at'])) if reported.tzinfo else None
+    except (TypeError, ValueError):
+        return None
 
 
 def validate(state, record):
@@ -70,9 +84,10 @@ def validate(state, record):
     require(data['domain'] in DOMAINS)
 
 
-def context_consented(record, space):
+def context_consented(record, space, project_preference=None):
     from .spaces import normalize_space
     return (record['kind'] == 'context' and normalize_space(record['space']) == normalize_space(space)
+            and (not record.get('id', '').startswith('project-pref-') or record['id'] == project_preference)
             and record['mode'] == 'normal' and record['data'].get('ai') is True
             and record['data'].get('sync') is True and record['data'].get('sensitivity') != 'secret')
 

@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from starlette.concurrency import run_in_threadpool
 
-from .domain import (Problem, authenticate, delete_record, fields, model_config, mutate, migrated_revision,
+from .domain import (Problem, authenticate, delete_record, deletion_space, fields, model_config, mutate, migrated_revision,
                      pair, queue_job, require, snapshot, string, validate_record)
 from .vault import canonical, now, open_backup, uid
 from .features import DEFAULT_TIMEZONE, VERSION
@@ -44,22 +44,87 @@ def identity(state, request, admin=False):
     return device_id, device
 
 
+def restore_deletion_ids(archive):
+    return archive["deleted"].keys() | archive.get("compacted_deletions", {}).keys()
+
+
+def validate_restore_deletions(state, archive):
+    from .profile import normalize_value, slot_spec
+    from .sharing import valid_space
+
+    def validate_space(key, space):
+        string(key, 128)
+        require(valid_space(space))
+        for record in (state['records'].get(key), archive['records'].get(key)):
+            require(not record or normalize_space(record['space']) == space, "BACKUP_SPACE_MISMATCH", 409)
+        local_space = deletion_space(state, key)
+        require(local_space is None or local_space == space, "BACKUP_SPACE_MISMATCH", 409)
+
+    compacted = archive.get('compacted_deletions', {})
+    require(isinstance(archive["deleted"], dict) and isinstance(compacted, dict))
+    for key, entry in compacted.items():
+        fields(entry, ['space'])
+        validate_space(key, entry['space'])
+        require(key not in archive['deleted'])
+    for key, deletion in archive["deleted"].items():
+        fields(deletion, ["space", "deleted_at"], ["memory_source_ids", "store_revision", "memory_slot", "memory_value"])
+        validate_space(key, deletion['space'])
+        string(deletion["deleted_at"], 64)
+        sources = deletion.get("memory_source_ids", [])
+        # A recovered tombstone may carry evidence from multiple revisions.
+        require(isinstance(sources, list))
+        for source in sources:
+            string(source, 128)
+        require(("memory_slot" in deletion) == ("memory_value" in deletion))
+        if "memory_slot" in deletion:
+            value = deletion["memory_value"]
+            require(slot_spec(deletion["memory_slot"]) is not None and isinstance(value, str)
+                    and bool(value) and normalize_value(value) == value)
+
+
+def apply_restore_deletions(state, archive):
+    active = state['deleted']
+    compacted = state['compacted_deletions']
+    pending = dict(archive['deleted'])
+    for key, entry in archive.get('compacted_deletions', {}).items():
+        if key in state['records']:
+            pending[key] = None
+        elif key not in active:
+            compacted.setdefault(key, entry)
+
+    while pending:
+        parents = {r['data'].get('parent_id') for r in state['records'].values()}
+        leaves = pending.keys() - parents
+        require(leaves, 'HAS_LINKED_ITEMS', 409)
+        for key in sorted(leaves):
+            delete_record(state, key)
+            restored = pending.pop(key)
+            if restored is None:
+                # A live copy received an archived compacted deletion. Publish
+                # the normal sync tombstone to any devices that still hold it.
+                continue
+            current = active.get(key, {})
+            merged = {**restored, **current}
+            sources = sorted(set(restored.get('memory_source_ids', ())) | set(current.get('memory_source_ids', ())))
+            if sources:
+                merged['memory_source_ids'] = sources
+            if key in compacted:
+                if not (sources or merged.get('memory_slot')):
+                    continue
+                del compacted[key]
+            if merged != current:
+                active[key] = {**merged, 'store_revision': state.store_revision + 1}
+
+
 def restore_plan(state, archive):
-    from .sharing import valid_space, shared_space
+    from .profile import normalize_value
+    from .sharing import shared_space
     from .space_migration import migrate_state
     migrate_state(archive)
     require(archive["owner_id"] == state["owner_id"], "BACKUP_OWNER_MISMATCH", 409)
     records = archive["records"]
-    require(isinstance(records, dict) and isinstance(archive["deleted"], dict))
-    for key, deletion in archive["deleted"].items():
-        string(key, 128)
-        fields(deletion, ["space", "deleted_at"], ["memory_source_ids", 'store_revision'])
-        require(valid_space(deletion['space']))
-        string(deletion["deleted_at"], 64)
-        sources = deletion.get("memory_source_ids", [])
-        require(isinstance(sources, list) and len(sources) <= 20)
-        for source in sources:
-            string(source, 128)
+    require(isinstance(records, dict))
+    validate_restore_deletions(state, archive)
     # Validate source relationships against the archive itself, then exclude local tombstones.
     for key, value in archive.get('family_spaces',{}).items():
         require(shared_space(key)); fields(value,['name']); string(value['name'],80)
@@ -78,8 +143,15 @@ def restore_plan(state, archive):
                 invalid.add(key)
             else:
                 raise
-    blocked = set(state["deleted"]) | set(archive["deleted"]) | invalid
+    blocked = restore_deletion_ids(archive) | invalid
+    blocked.update(key for key in records if deletion_space(state, key) is not None)
     additions = {k: copy.deepcopy(r) for k, r in records.items() if k not in state["records"] and k not in blocked}
+    forgotten_values, forgotten_sources = set(), set()
+    for deletions in (state['deleted'], archive['deleted']):
+        for entry in deletions.values():
+            if 'memory_slot' in entry:
+                forgotten_values.add((entry['space'], entry['memory_slot'], entry['memory_value']))
+            forgotten_sources.update((entry['space'], source) for source in entry.get('memory_source_ids', ()))
     for record in additions.values():
         if record['kind'] == 'legacy_grant':
             # Restoring old data never revives a release or stale consent.
@@ -94,10 +166,16 @@ def restore_plan(state, archive):
             record['data']['recipe_signature'] = recipe_signature(parent) if parent and parent['revision'] == record['data']['recipe_revision'] else '0' * 64
     # Never restore a child whose evidence is deleted, different or unavailable locally.
     for key, record in list(additions.items()):
-        if record["kind"] == "message" and record["data"]["role"] == "assistant":
+        data = record['data']
+        space = record['space']
+        if record["kind"] == "message" and data["role"] == "assistant":
             # The archive intentionally omits job dependencies; don't revive an
             # assistant answer whose full provenance cannot be reconstructed.
             del additions[key]
+        elif record['kind'] == 'memory' and data['status'] in {'active', 'candidate', 'needs_review'}:
+            value = (space, data.get('slot'), normalize_value(data.get('value', data['text'])))
+            if value in forgotten_values or any((space, ref['id']) in forgotten_sources for ref in data['sources']):
+                del additions[key]
     # Iterate to a fixed point: a rejected parent also rejects its descendants,
     # regardless of archive ordering. Local records always win over the archive.
     while True:
@@ -105,7 +183,7 @@ def restore_plan(state, archive):
         rejected = []
         for key, record in additions.items():
             parent_id = record['data'].get('parent_id')
-            if parent_id and (parent_id not in combined or combined[parent_id]['space'] != record['space']):
+            if parent_id and (parent_id in blocked or parent_id not in combined or combined[parent_id]['space'] != record['space']):
                 rejected.append(key)
                 continue
             origin = record['data'].get('origin', {})
@@ -138,6 +216,104 @@ def restore_plan(state, archive):
             del additions[key]
     conflicts = [k for k, r in records.items() if k in state["records"] and r != state["records"][k]]
     return additions, conflicts
+
+
+def learned_row(row, rule):
+    from .spaces import normalize_space
+    if not isinstance(row, dict) or row.get('action') not in {'notify', 'track', 'silent'}:
+        return None
+    if not isinstance(row.get('space'), str) or not isinstance(row.get('item_type'), str) or len(row['item_type']) > 80:
+        return None
+    window = row.get('window')
+    if not (window is None or isinstance(window, list) and len(window) == 2 and window[0] != window[1]
+            and all(type(hour) is int and 0 <= hour <= 23 for hour in window)):
+        return None
+    sources = row.get('sources', [])
+    if not isinstance(sources, list) or not all(isinstance(source, str) and len(source) <= 128 for source in sources):
+        return None
+    result = dict(space=normalize_space(row['space']), item_type=row['item_type'], window=window,
+                  action=row['action'], sources=sources[-20:])
+    if rule:
+        if not isinstance(row.get('rule'), str) or len(row['rule']) > 200:
+            return None
+        result['rule'] = row['rule']
+        if 'expires_at' in row:
+            from .features import timestamp
+            try:
+                result['expires_at'] = timestamp(row['expires_at'])
+            except Problem:
+                return None
+    return result
+
+
+def restore_preferences(state, archive, *, suggestions=True):
+    """Fill settings still at their defaults; locally chosen values always win."""
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    archived = archive.get('preferences')
+    if not isinstance(archived, dict):
+        return
+    current = state['preferences']
+    versions = current.setdefault('field_versions', {})
+    def local_default(key):
+        return versions.get(key, {}).get('origin', 'default') == 'default' and (key in versions or key not in current)
+    def integer(low, high):
+        return lambda value: type(value) is int and low <= value <= high
+    def valid_zone(value):
+        try:
+            return isinstance(value, str) and len(value) <= 80 and ZoneInfo(value) is not None
+        except (ZoneInfoNotFoundError, ValueError):
+            return False
+    checks = {'proactive': lambda value: type(value) is bool, 'daily_limit': integer(0, 10),
+              'model_proactive': lambda value: type(value) is bool, 'model_daily_limit': integer(0, 20),
+              'timezone': valid_zone, 'conversation_quiet_seconds': integer(0, 86400),
+              'dreaming_hour': integer(0, 7)}
+    if not suggestions:
+        del checks['model_proactive']
+    chosen = {key: archived[key] for key, check in checks.items() if key in archived and check(archived[key])}
+    quiet = (archived.get('quiet_start'), archived.get('quiet_end'))
+    if all(integer(0, 23)(hour) for hour in quiet):
+        chosen.update(quiet_start=quiet[0], quiet_end=quiet[1])
+    archived_versions = archived.get('field_versions') if isinstance(archived.get('field_versions'), dict) else {}
+    for key, value in chosen.items():
+        if not local_default(key) or current.get(key) == value:
+            continue
+        current[key] = value
+        origin = archived_versions.get(key, {}).get('origin') if isinstance(archived_versions.get(key), dict) else None
+        if key in versions or key == 'timezone':
+            versions[key] = {'version': versions.get(key, {}).get('version', 0) + 1,
+                             'origin': origin if origin in {'user', 'default'} else 'user'}
+    learning = archived.get('dreaming')
+    if isinstance(learning, dict):
+        local = current.setdefault('dreaming', {})
+        for name, cap in (('rules', 30), ('clues', 60)):
+            rows = learning.get(name)
+            if not isinstance(rows, list):
+                continue
+            present = local.setdefault(name, [])
+            keys = {(normalize_space(row['space']), row['item_type'], str(row.get('window')), row['action']) for row in present}
+            for row in rows[-cap:]:
+                row = learned_row(row, name == 'rules')
+                if row and (row['space'], row['item_type'], str(row['window']), row['action']) not in keys:
+                    present.append(row)
+                    keys.add((row['space'], row['item_type'], str(row['window']), row['action']))
+            local[name] = present[-cap:]
+    news = archived.get('news')
+    if 'news' not in current and isinstance(news, dict):
+        from .news import FEEDS
+        boards, minutes = news.get('boards'), news.get('poll_minutes')
+        if (isinstance(boards, list) and all(isinstance(b, str) and b in FEEDS for b in boards)
+                and len(set(boards)) == len(boards) and type(minutes) is int and 1 <= minutes <= 1440):
+            current['news'] = dict(boards=list(boards), poll_minutes=minutes)
+    from .thought_candidates import refresh_policy
+    refresh_policy(state)
+    if not current['proactive'] or not current.get('model_proactive', False):
+        for job in state['jobs'].values():
+            if job['kind'] == 'proactive' and job['state'] in {'queued', 'running'}:
+                job.update(state='cancelled', error='PROACTIVE_DISABLED', partial='')
+    if not current['proactive']:
+        for suggestion in state['suggestions'].values():
+            if suggestion['state'] in {'new', 'snoozed'}:
+                suggestion['state'] = 'dismissed'
 
 
 def router(vault):
@@ -180,7 +356,7 @@ def router(vault):
             degraded = getattr(request.app.state, 'worker_error', None) or any(step['consecutive_failures'] for step in worker.values())
             return {"protocol": "preview-1", "status": "degraded" if degraded else "ready",
                     "center_id": state["center_id"], 'worker': worker,
-                    'features': ['occurred_at', 'jobs_delta', 'light_sync', 'event_departure', 'task_place', 'letter_photo', 'pantry_expires_on', 'inventory_batches', 'thought_candidates_v1', 'photo_analysis_1440'], **semantic_health(state), **tls_status(vault.path.parent)}
+                    'features': ['occurred_at', 'jobs_delta', 'light_sync', 'event_departure', 'task_place', 'letter_photo', 'pantry_expires_on', 'inventory_batches', 'thought_candidates_v1', 'photo_analysis_1440', 'pairing_recovery_v1', 'compound_chat_v1'], **semantic_health(state), **tls_status(vault.path.parent)}
 
     @api.post('/devices/heartbeat')
     def heartbeat(request: Request):
@@ -247,11 +423,28 @@ def router(vault):
     @api.post("/pair")
     def pairing(request: Request):
         value = sync_body(request, 4096)
-        fields(value, ["pairing_id", "token"])
+        fields(value, ["pairing_id", "token"], ["attempt_id"])
         string(value["pairing_id"], 128); string(value["token"], 128)
+        attempt = value.get('attempt_id')
+        if attempt is not None:
+            import re
+            require(isinstance(attempt, str) and re.fullmatch(r'[0-9a-f-]{36}', attempt))
         with vault.transaction() as state:
             from .owner_access import PAIRING_ID, enroll
-            if value["pairing_id"] == PAIRING_ID:
+            from .vault import digest
+            from datetime import timedelta
+            key = 'pair-recovery:' + digest(value['pairing_id'] + '\0' + value['token'] + '\0' + attempt) if attempt else None
+            if key:
+                private = state['private_items']
+                for stale in [k for k in private if k.startswith('pair-recovery:') and private[k]['expires_at'] <= now()]:
+                    private.pop(stale)
+            saved = state['private_items'].get(key) if key else None
+            if saved:
+                result = dict(saved['result'])
+                device = state['devices'].get(result['device_id'])
+                if not device or device['revoked'] or device['expires_at'] <= now():
+                    result = None
+            elif value["pairing_id"] == PAIRING_ID:
                 result = enroll(vault, state, value["token"], "小满手机", admin=False)
             else:
                 result = pair(state, value["pairing_id"], value["token"])
@@ -265,6 +458,9 @@ def router(vault):
                 if delivery['owner'] is None:
                     delivery['owner'] = result['device_id']
                 result['thought_delivery_owner'] = delivery['owner']
+            if result is not None and key and not saved:
+                state['private_items'][key] = {'result':dict(result),
+                    'expires_at':(datetime.fromisoformat(now()) + timedelta(minutes=30)).isoformat()}
         if result is None:
             raise Problem('PAIRING_FAILED', 401)
         from .certificates import tls_status
@@ -944,7 +1140,7 @@ def router(vault):
             state["restore_preview"] = {"token": token, "device_id": actor, "archive": archive, "seq": state["seq"],
                 "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()}
             result = {"confirmation_token": token, "additions": len(additions), "conflicts": len(conflicts),
-                      "deletions": len(set(archive["deleted"]) & set(state["records"]))}
+                      "deletions": len(restore_deletion_ids(archive) & state["records"].keys())}
         return result
 
     @api.post("/restore/commit")
@@ -963,18 +1159,9 @@ def router(vault):
             require(preview["seq"] == state["seq"], "PREVIEW_STALE", 409)
             archive = preview.get('archive') or state['private_items']['restore_archive']
             additions, conflicts = restore_plan(state, archive)
-            pending = dict(archive["deleted"])
-            while pending:
-                leaves = [key for key in pending if not any(r["data"].get("parent_id") == key for r in state["records"].values())]
-                require(leaves, "HAS_LINKED_ITEMS", 409)
-                for key in leaves:
-                    delete_record(state, key)
-                    restored = pending.pop(key)
-                    current = state["deleted"].get(key, {})
-                    if current.get("memory_source_ids") and not restored.get("memory_source_ids"):
-                        restored = {**restored, "memory_source_ids": current["memory_source_ids"]}
-                    state["deleted"][key] = {**restored, 'store_revision': state.store_revision + 1}
+            apply_restore_deletions(state, archive)
             state["records"].update(additions)
+            restore_preferences(state, archive)
             for key, event in archive.get("usage_events", {}).items():
                 state["usage_events"].setdefault(key, event)
             state.setdefault('family_spaces',{}).update(archive.get('family_spaces',{}))

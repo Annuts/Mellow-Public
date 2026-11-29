@@ -4,12 +4,17 @@ import copy
 import hashlib
 
 from .archive import entries, instant
-from .domain import fields, require, string
+from .domain import deletion_space, fields, require, string
 from .vault import now, uid
 
 
+AUDIT_LIMIT = 1000
+
+
 def audit(state, actor, action, identifier):
-    state.setdefault('legacy_audit', []).append(dict(at=now(), actor=actor, action=action, grant_id=identifier))
+    entries = state.setdefault('legacy_audit', [])
+    entries.append(dict(at=now(), actor=actor, action=action, grant_id=identifier))
+    del entries[:-AUDIT_LIMIT]
 
 
 def _digest(*parts):
@@ -18,7 +23,7 @@ def _digest(*parts):
 
 def _put_once(state, record):
     """Create a notification once. An existing record or deletion tombstone is the user's decision."""
-    if record['id'] in state['records'] or record['id'] in state.get('deleted', {}):
+    if record['id'] in state['records'] or deletion_space(state, record['id']) is not None:
         return False
     state['records'][record['id']] = record
     return True

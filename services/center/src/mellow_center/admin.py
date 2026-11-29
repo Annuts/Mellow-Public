@@ -18,7 +18,7 @@ from .spaces import normalize_space, normalize_spaces
 
 
 def revision(state):
-    values = {k:state.get(k) for k in ('connectors','automation_rules','model','preferences','backup_policy','usage_prices')}
+    values = {k:state.get(k) for k in ('connectors','connector_project_bindings','automation_rules','model','preferences','backup_policy','usage_prices')}
     values['credentials'] = state['credentials']
     # Heartbeats are operational state, not configuration edits.
     values['connectors'] = {k:{a:b for a,b in c.items() if a!='last_seen'} for k,c in state.get('connectors',{}).items()}
@@ -101,7 +101,20 @@ def apply(state, actor, device, value, directory):
     action, data = value['action'], value['data']
     result: dict[str, Any] = {'saved':True}
     target: Any = ''
-    if action == 'model.save':
+    if action == 'connector.project_bind':
+        fields(data, ['project_id','record_id','enabled'])
+        require(isinstance(data['project_id'], str) and re.fullmatch('[a-f0-9]{64}', data['project_id']))
+        record = state['records'].get(string(data['record_id'], 128))
+        require(record and record['kind'] in {'context','project'} and record['mode'] == 'normal', 'NOT_FOUND', 404)
+        scoped(device, record['space'])
+        bindings = state.setdefault('connector_project_bindings', {}).setdefault(data['project_id'], [])
+        if boolean(data['enabled']):
+            if record['id'] not in bindings:
+                bindings.append(record['id'])
+        elif record['id'] in bindings:
+            bindings.remove(record['id'])
+        target = record['id']
+    elif action == 'model.save':
         fields(data,['config'],['key'])
         config = model_config(data['config'])
         require(set(config['spaces']) <= set(device['spaces']), 'PERMISSION_REVOKED',403)

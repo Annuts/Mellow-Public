@@ -69,7 +69,7 @@ def unseal(key: bytes, data: bytes, aad: bytes):
 
 def empty_state() -> dict[str, Any]:
     return dict(version=1, owner_id=uid(), center_id=uid(), seq=0, owner_personal_space_v1=True,
-                records={}, deleted={}, receipts={}, devices={}, pairing={},
+                records={}, deleted={}, compacted_deletions={}, receipts={}, devices={}, pairing={},
                 jobs={}, usage_events={}, model=None, credentials={}, budgets={},
                 preferences={"proactive": True, "daily_limit": DEFAULT_SUGGESTION_LIMIT,
                              "quiet_start": 22, "quiet_end": 8,
@@ -78,7 +78,8 @@ def empty_state() -> dict[str, Any]:
                 suggestions={}, private_items={}, semantic_vectors={})
 
 
-COLLECTIONS = ("records", "deleted", "receipts", "jobs", "suggestions", "usage_events", "private_items", "semantic_vectors")
+COLLECTIONS = ("records", "deleted", "compacted_deletions", "receipts", "jobs", "suggestions",
+               "usage_events", "private_items", "semantic_vectors")
 ITEM_DDL = "CREATE TABLE IF NOT EXISTS vault_items (collection TEXT NOT NULL, key_hash BLOB NOT NULL, body BLOB NOT NULL, PRIMARY KEY(collection,key_hash))"
 
 
@@ -398,6 +399,8 @@ class Vault:
         # Never export credentials, session tokens, job prompts or pairing tokens.
         with self.view() as state:
             data = {k: copy.deepcopy(state[k]) for k in ("version", "owner_id", "records", "deleted", "preferences", "usage_events")}
+            if state['compacted_deletions']:
+                data['compacted_deletions'] = copy.deepcopy(state['compacted_deletions'])
             if state.get('family_spaces'): data['family_spaces'] = copy.deepcopy(state['family_spaces'])
         salt = secrets.token_bytes(16)
         body = seal(derive(password, salt), data, b"mellow-backup-preview-1")
@@ -414,7 +417,7 @@ def open_backup(bundle: dict[str, Any], password: str) -> dict[str, Any]:
     body = base64.b64decode(bundle["body"], validate=True)
     data = unseal(derive(password, salt), body, b"mellow-backup-preview-1")
     required = {"version", "owner_id", "records", "deleted", "preferences"}
-    if not required <= set(data) <= required | {'family_spaces','usage_events'} or data["version"] != 1:
+    if not required <= set(data) <= required | {'family_spaces', 'usage_events', 'compacted_deletions'} or data["version"] != 1:
         raise ValueError("Invalid backup contents")
     from .usage import validate_archive
     validate_archive(data.get('usage_events', {}))

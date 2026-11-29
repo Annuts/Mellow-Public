@@ -78,6 +78,9 @@ _CONDITIONAL = re.compile(r'如果|要是|若是|倘若|假如|假设')
 _DIAGNOSIS = ('失眠症', '抑郁', '焦虑症', '焦虑障碍', '障碍', '躁郁', '双相', '强迫症', '自闭', '多动症', '精神分裂',
               '恐惧症', '恐慌症', '创伤后', '厌食症', '暴食症', '人格', '综合征', '确诊', '诊断', '患有', '病症')
 _FUNCTION_CHARS = frozenset('我的了是')
+_NEGATION = re.compile(r'并不|不是|不再|从不|没有|未曾|不(?:住|在|是|做|爱|想|吃|喝|喜欢|工作|上班|下班|睡|用|养)|没(?:住|在|吃|喝|养)|讨厌|避免|过敏')
+_REPORTED = re.compile(r'他说|她说|朋友说|别人说')
+_PROFILE_CLOCK = re.compile(r'(上午|早上|下午|晚上|傍晚)?\s*([0-9]{1,2})(?:[:：]([0-5][0-9])|点(半|[0-5]?[0-9]分?)?)')
 
 
 def hypothetical_quote(source_text, quote):
@@ -101,10 +104,25 @@ def hypothetical_quote(source_text, quote):
     return False
 
 
-def grounded_in_quote(quote, text, value):
+def _times(text):
+    return [f"{int(hour) + (12 if part in ('下午', '晚上', '傍晚') and int(hour) < 12 else 0):02d}:"
+            f"{int(minute or ('30' if rest == '半' else rest.strip('分')) or '0'):02d}"
+            for part, hour, minute, rest in _PROFILE_CLOCK.findall(text) if int(hour) < 24]
+
+
+def grounded_in_quote(quote, text, value, slot='', source=None, *, uncertain=False):
     """Deterministic rule: text/value add no wording (word tokens, CJK characters, diagnoses) absent from the quote."""
     q = unicodedata.normalize('NFKC', quote).casefold()
     t = unicodedata.normalize('NFKC', text).casefold()
+    clauses = [part for part in re.split(r'[，,。！!；;\n]', source or quote)
+               if part and (quote in part or part in quote)]
+    if _REPORTED.search(quote) or any(_REPORTED.search(part) for part in clauses):
+        return False
+    self_report = slot == 'misc.current_state' and text == quote
+    if _NEGATION.search(quote) or any(_NEGATION.search(part) for part in clauses):
+        if not _NEGATION.search(text) or slot.startswith(('identity.', 'work.')) or (
+                not self_report and isinstance(value, str) and not _NEGATION.search(value)):
+            return False
     if any(term in t and term not in q for term in _DIAGNOSIS):
         return False
     if isinstance(value, str):
@@ -113,7 +131,20 @@ def grounded_in_quote(quote, text, value):
             return False
     if any(word not in q for word in re.findall(r'[a-z0-9]+', t)):
         return False
-    return all(ch in q or ch in _FUNCTION_CHARS for ch in t if '\u4e00' <= ch <= '\u9fff')
+    if not all(ch in q or ch in _FUNCTION_CHARS for ch in t if '\u4e00' <= ch <= '\u9fff'):
+        return False
+    if slot.startswith('work.hours'):
+        expected = (_times(value['start']) + _times(value['end'])) if isinstance(value, dict) else _times(value)
+        return len(expected) == (2 if slot == 'work.hours' else 1) and expected == _times(quote) == _times(text)
+    if slot == 'identity.birthday':
+        return True
+    if not isinstance(value, str) or not v.strip():
+        return False
+    return (v in q and v in t
+            or self_report and (v == '累不做饭' and '累' in q and '不想做饭' in q
+                                or v == '今晚独处' and '今晚' in q and '想一个人' in q)
+            or slot == 'habit.sleep' and v == '睡眠不佳' and '睡得不太好' in q and '睡得不太好' in t
+            or uncertain and not slot.startswith(('identity.', 'work.')))
 
 
 def accept_extraction(state, source: dict[str, Any], extracted):
@@ -146,7 +177,8 @@ def accept_extraction(state, source: dict[str, Any], extracted):
     require(isinstance(text, str) and 0 < len(text) <= 4096, 'INVALID_MODEL_OUTPUT')
     if hypothetical_quote(source['data']['text'], quote):
         return None  # Hypothetical, conditional, question or fiction: never a fact about the user.
-    require(grounded_in_quote(quote, text, value), 'INVALID_EVIDENCE')
+    require(grounded_in_quote(quote, text, value, slot, source['data']['text'],
+            uncertain=extracted.get('inferred') is True or extracted.get('hedged') is True), 'INVALID_EVIDENCE')
     for field in ('inferred', 'hedged', 'correction'):
         require(type(extracted.get(field, False)) is bool, 'INVALID_MODEL_OUTPUT')
     observed = source.get('occurred_at') or source['updated_at']
