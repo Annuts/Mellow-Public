@@ -123,6 +123,9 @@ def main():
     certificate.add_subparsers(dest='tls_command', required=True).add_parser('renew')
     initialize = sub.add_parser('init')
     initialize.add_argument('--hostname', action='append', default=[])
+    key_file = sub.add_parser(
+        'key-file', help='Write the raw vault key to a new private file for serve --vault-key-file')
+    key_file.add_argument('--output', type=Path, required=True)
     pairing = sub.add_parser('pair')
     pairing.add_argument('--name', required=True)
     pairing.add_argument('--space', choices=['personal', 'life', 'work'], action='append', required=True)
@@ -201,6 +204,21 @@ def main():
         tls(directory, args.hostname)
         print('Initialized. TLS SHA-256:', fingerprint(directory))
         print('TLS SPKI SHA-256:', tls_status(directory)['tls_spki_sha256'])
+        return
+    if args.command == 'key-file':
+        try:
+            vault = Vault.unlock(path, getpass.getpass('Vault passphrase: '))
+        except Exception:
+            parser.error('Wrong vault passphrase, or the vault is not initialized')
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            parser.error(f'{args.output} already exists; refusing to overwrite it')
+        with os.fdopen(fd, 'wb') as target:
+            target.write(vault.key)
+        os.chmod(args.output, 0o600)
+        print('Vault key written to', args.output)
         return
     if args.command == 'service-uninstall':
         from .macos_service import uninstall

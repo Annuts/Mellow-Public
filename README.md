@@ -19,6 +19,12 @@
 
 ## 0.16 系列更新
 
+### 0.16.4
+
+- 家庭中枢改为全程 Docker 部署：建库、生成密钥都在容器里完成，宿主机不再需要 Python。新增 `key-file` 命令，见[部署中枢](docs/部署中枢.md)。
+- 「我的」里的外观入口改名为「小满与外观」，与页面一致。
+- 五个文件及校验值见 [发布页](https://github.com/Annuts/Mellow-Public/releases/tag/v0.16.4)。
+
 ### 0.16.3
 
 - 首页「需要允许小满设置闹钟」的提示改为页内提示，不再压在状态栏下面，点「去允许」即可打开准时提醒权限。
@@ -97,25 +103,32 @@
 2. **试用与权限**
    打开「聊天」，输入「十分钟后提醒我喝水」即可体验。为了让提醒准时送达，请按引导开启系统通知与「闹钟和提醒」权限（OPPO / 一加等国产系统后台设置见[准时提醒与精确闹钟权限](docs/使用指南.md#准时提醒与精确闹钟权限)）。
 3. **按需配置 AI 模型（可选）**
-   记事、提醒、离线 OCR、离线语音都**不需要**密钥。想使用自由聊天、自动记忆提炼或主动联想，可到「我的 → 高级 → 模型」填入你自己的 DeepSeek 密钥并开启「使用手机直连」。
+   记事、提醒、离线 OCR、离线语音都**不需要**密钥。想使用自由聊天、自动记忆提炼或主动联想，可到「我的 → 模型」填入你自己的 DeepSeek 密钥并开启「使用手机直连」。
 4. **升级与换机**
    - **升级**：下载同签名的新版 APK 直接覆盖安装即可，**不要先卸载旧版**。
    - **换机**：在旧手机「我的 → 隐私与备份」导出加密备份并另存到手机以外，新手机安装后恢复即可。
 
 ### 2. 自托管家庭中枢（可选）
 
-如果你有一台常开的电脑或 NAS（装有 Docker Compose 和 Python 3.11+），可以部署小满家庭中枢，解锁多设备同步、网页管理台、语义检索与家庭共享：
+如果你有一台常开的电脑或 NAS（装有 Docker 与 Compose，宿主机不需要 Python），可以部署小满家庭中枢，解锁多设备同步、网页管理台、语义检索与家庭共享：
 
 ```sh
 git clone https://github.com/Annuts/Mellow-Public.git Mellow && cd Mellow
 
-# 1. 初始化加密资料库与自签 TLS 证书（以 macOS 路径为例）
-python3 -m venv services/center/.venv
-services/center/.venv/bin/python -m pip install -e services/center
-MELLOW_DATA="$HOME/Library/Application Support/MellowCenter"
-services/center/.venv/bin/mellow-center --data-dir "$MELLOW_DATA" init --hostname mellow-mini.local
+# 1. 构建镜像（连不上 Docker Hub 时见部署文档换用基础镜像源）
+docker build -t mellow-center:local services/center
 
-# 2. 按部署文档生成密钥文件、创建外部数据卷并编写 production.env（见部署中枢第 2–4 步）
+# 2. 创建数据卷，在容器里初始化加密资料库与自签证书，再生成密钥文件
+docker volume create mellow_center_data
+docker run --rm --user 0 --entrypoint chown -v mellow_center_data:/data \
+  mellow-center:local "$(id -u):$(id -g)" /data
+docker run --rm -it --user "$(id -u):$(id -g)" -v mellow_center_data:/var/lib/mellow \
+  mellow-center:local init --hostname mellow-mini.local
+MELLOW_HOME="$HOME/Library/Application Support/MellowDocker"
+mkdir -p "$MELLOW_HOME" && chmod 700 "$MELLOW_HOME"
+docker run --rm -it --user "$(id -u):$(id -g)" -v mellow_center_data:/var/lib/mellow \
+  -v "$MELLOW_HOME":/out mellow-center:local key-file --output /out/vault.key
+# 然后按部署文档第 4 步编写 production.env
 
 # 3. 启动中枢并生成手机配对邀请
 docker compose --env-file production.env up -d --build --wait
@@ -124,7 +137,7 @@ docker compose --env-file production.env exec -it center python -m mellow_center
   --lan https://mellow-mini.local:8765
 ```
 
-把最后一条命令输出的配对邀请粘贴到手机「我的 → 连接 → 家里的小满主机」即可完成配对。
+把最后一条命令输出的配对邀请粘贴到手机「我的 → 家里的主机与同步 → 家里的小满主机 → 连接小满主机」即可完成配对。
 完整部署步骤、TLS 证书信任、Tailscale 异地访问、自动备份与升级方法，请阅读 **[家庭中枢部署指南](docs/部署中枢.md)**。
 
 ---

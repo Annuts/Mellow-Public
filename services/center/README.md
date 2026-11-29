@@ -2,10 +2,11 @@
 
 Python 3.11+、FastAPI、逐记录加密 SQLite，单实例运行。协议 `/api/preview`，网页管理台在 `/console`，随服务一起启动，不需要单独的前端构建。
 
+部署只需要 Docker，见[部署中枢](../../docs/部署中枢.md)。下面是本地开发和跑测试用的环境：
+
 ```sh
 python3 -m venv services/center/.venv
 services/center/.venv/bin/python -m pip install -e 'services/center[dev]'
-services/center/.venv/bin/python -m pytest services/center/tests -q
 services/center/.venv/bin/mellow-center --help
 ```
 
@@ -22,4 +23,3 @@ services/center/.venv/bin/mellow-center --help
 
 可选依赖：`dev`（测试）、`browser`（浏览器验收）和 `voice`（`faster-whisper`，中枢侧语音转写），例如 `pip install -e 'services/center[voice]'`。
 
-浏览器验收：安装 `services/center[dev,browser]`，执行 `./scripts/dev/local-env.sh console`，用本机 Chrome 和独立合成库，报告与截图保存在 `dist/local-build/console` 和 `dist/local-build/admin`。其他平台用 `MELLOW_CHROME` 指定 Chromium 路径。
